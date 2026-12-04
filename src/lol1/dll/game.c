@@ -587,6 +587,9 @@ static void PatchFinaleText(uint32_t lo, uint32_t hi)
 }
 
 /* ---------- 起動の検出と書き換え ---------- */
+static int cbSP;
+static uint32_t CB_Speaker(void);
+
 void Game_Init(void)
 {
     LoadButtons();
@@ -597,6 +600,7 @@ void Game_Init(void)
     cbUD = AllocCallback(CB_UnDip);
     cbBR = AllocCallback(CB_Break);
     cbSW = AllocCallback(CB_StrWidth);
+    cbSP = AllocCallback(CB_Speaker);
     LogF("コールバック %d %d %d %d", cbTP, cbCW, cbUD, cbBR);
 }
 
@@ -634,9 +638,66 @@ static void Patch(Prog *p)
          p->name, t, p->charwidth, p->undip, p->brk, p->fontptr, p->logicpage, p->pagetbl, p->xlat);
 }
 
+#define NAMELEN 11
+/* 名前の英語と訳の組（声のファイルを選ぶときに英語の頭文字へ戻すため） */
+static struct { char en[NAMELEN + 1], ja[NAMELEN + 1]; } g_nm[16];
+static int g_nnm;
+static uint16_t g_spdisp;
+
+static void RememberName(const char *en, const char *ja)
+{
+    int i;
+    for (i = 0; i < g_nnm; i++) if (!strcmp(g_nm[i].ja, ja)) return;
+    if (g_nnm >= 16) return;
+    lstrcpynA(g_nm[g_nnm].en, en, NAMELEN + 1);
+    lstrcpynA(g_nm[g_nnm].ja, ja, NAMELEN + 1);
+    g_nnm++;
+}
+
+/* 仲間が話すとき、声のファイル名（"%3d%c%c"）の 1 文字目には名前の頭の 1 バイトを使う
+   （mov al, es:[bx+名前] / pop bp / retf）。名前を訳に替えると、別の人の声や汎用の声が鳴るので、
+   訳の名前なら英語の名前の頭文字を返す */
+static uint32_t CB_Speaker(void)
+{
+    uint32_t a = segbase(S_ES) + reg16(R_BX) + g_spdisp;
+    uint8_t ch = rd8(a);
+    char nm[NAMELEN + 1];
+    int i;
+    if (ch >= 0x80) {
+        for (i = 0; i < NAMELEN; i++) nm[i] = (char)rd8(a + i);
+        nm[NAMELEN] = 0;
+        for (i = 0; i < g_nnm; i++)
+            if (!strcmp(nm, g_nm[i].ja)) { ch = (uint8_t)g_nm[i].en[0]; break; }
+    }
+    DBX_REGS[R_AX] = (DBX_REGS[R_AX] & 0xFFFFFF00u) | ch;
+    if (g_trace) LogF("声の頭文字 %c", ch < 0x80 ? ch : '?');
+    return 0;
+}
+
+static void PatchSpeaker(uint32_t lo, uint32_t hi)
+{
+    static const uint8_t b[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x56, 0x06, 0x83, 0xFA, 0x41, 0x7C, 0x04, 0x8A, 0xC2, 0xEB, 0x28,
+                                 0x8B, 0xDA, 0x69, 0xDB, 0x82, 0x00, 0xB8, 0, 0, 0x8E, 0xC0, 0x26, 0xF7, 0x87, 0, 0, 0x01, 0x00,
+                                 0x75, 0x04, 0xB0, 0x00, 0xEB, 0x10, 0x8B, 0xDA, 0x69, 0xDB, 0x82, 0x00, 0xB8, 0, 0, 0x8E, 0xC0,
+                                 0x26, 0x8A, 0x87, 0, 0, 0x5D, 0xCB };
+    static const uint8_t m[] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF,
+                                 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF,
+                                 0xFF, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF };
+    static const Pattern pat = { "SPEAKER", sizeof b, b, m };
+    uint32_t t;
+    int n;
+    if (!cbSP) return;
+    t = Scan(lo, hi, &pat, &n);
+    if (n != 1) { if (n) LogF("声の頭文字の関数が %d か所", n); return; }
+    g_spdisp = rd16(t + 0x35);
+    PutCB(t + 0x32, cbSP);
+    wr8(t + 0x36, 0x90);
+    LogF("声の頭文字を英語の名前から取る (%05X)", t + 0x32);
+}
+
 /* MAIN.EXE の人物の表（0x82 刻み、名前は 11 バイトの欄）の名前を訳に替える */
 #define NAMESTRIDE 0x82
-#define NAMELEN 11
 static void PatchNames(uint32_t lo, uint32_t hi)
 {
     static const Pattern pat = { "NAMES", 11, (const uint8_t *)"Michael\0\0\0\0",
@@ -655,6 +716,7 @@ static void PatchNames(uint32_t lo, uint32_t hi)
         if ((uint8_t)en[0] >= 0x80 || !en[0]) continue;
         ja = Text_Find(en, (int)strlen(en));
         if (!ja || strlen(ja) >= NAMELEN) continue;
+        RememberName(en, ja);
         for (i = 0; i < NAMELEN; i++) wr8(a + i, 0);
         for (i = 0; ja[i]; i++) wr8(a + i, (uint8_t)ja[i]);
         done++;
@@ -693,6 +755,7 @@ static void OnLoaded(uint32_t lo, uint32_t hi, const char *fname)
     p->used = 1;
     Patch(p);
     PatchNames(lo, hi);
+    PatchSpeaker(lo, hi);
     PatchConfirm(lo, hi);
     PatchIntroText(lo, hi);
     PatchTextOn(lo, hi);
